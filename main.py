@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""
+YouTube Queue Organizer
+Lê uma playlist do YouTube, classifica vídeos por canal e reordena
+conforme regras: Categoria → Idioma (PT → EN) → Canal → Data de publicação.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+try:
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+except ImportError:
+    print("❌ Dependências faltando. Execute: pip install -r requirements.txt")
+    sys.exit(1)
+
+try:
+    from langdetect import detect, LangDetectException
+    LANGDETECT_AVAILABLE = True
+except ImportError:
+    LANGDETECT_AVAILABLE = False
+    print("⚠️  langdetect não instalado — fallback de idioma limitado.")
+
+# ─── Configuração ─────────────────────────────────────────────────────────────
+
+SCOPES = ["https://www.googleapis.com/auth/youtube"]
+
+CATEGORY_ORDER = ["Comida", "Cinema", "Business", "Café", "Variados", "Tecnologia"]
+
+# Palavras-chave para sugestão automática de categoria
+CATEGORY_KEYWORDS: dict[str, list[str]] = {
+    "Comida": [
+        "food", "recipe", "cook", "chef", "restaurant", "eat", "taste", "cuisine",
+        "kitchen", "bake", "grill", "bbq", "burger", "pizza", "sushi", "vegan",
+        "comida", "receita", "cozinha", "culinária", "gastronomia", "restaurante",
+        "comer", "prato", "sabor", "churrasco", "hamburguer", "confeitaria",
+    ],
+    "Cinema": [
+        "movie", "film", "cinema", "review", "trailer", "series", "tv", "actor",
+        "director", "hollywood", "netflix", "streaming", "disney", "anime",
+        "filme", "série", "ator", "crítica", "resenha", "assistir", "temporada",
+    ],
+    "Business": [
+        "business", "startup", "entrepreneur", "marketing", "finance", "invest",
+        "money", "sales", "management", "leadership", "strategy", "growth", "stock",
+        "negócio", "empreendedor", "finanças", "investimento", "vendas", "empresa",
+        "gestão", "renda", "lucro", "mercado",
+    ],
+    "Café": [
+        "coffee", "espresso", "barista", "brew", "latte", "cappuccino", "mocha",
+        "aeropress", "chemex", "v60", "dripper", "roast",
+        "café", "xícara", "grão", "torrefação", "coador", "extração",
+    ],
+    "Tecnologia": [
+        "tech", "technology", "programming", "software", "hardware", "coding",
+        "developer", "linux", "python", "javascript", "typescript", "ai", "llm",
+        "machine learning", "cloud", "devops", "github", "terminal", "keyboard",
+        "tecnologia", "programação", "desenvolvimento", "computador", "teclado",
+    ],
+}
+
+# ─── Caminhos ─────────────────────────────────────────────────────────────────
+
+BASE_DIR         = Path(__file__).parent
+CHANNELS_FILE    = BASE_DIR / "channels.json"
+CONFIG_FILE      = BASE_DIR / "config.json"
+TOKEN_FILE       = BASE_DIR / "token.json"
+CLIENT_SECRETS   = BASE_DIR / "client_secrets.json"
+
+
+# ─── Autenticação ─────────────────────────────────────────────────────────────
+
+def get_credentials() -> Credentials:
+    creds = None
+    if TOKEN_FILE.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CLIENT_SECRETS.exists():
+                print(f"\n❌ Arquivo '{CLIENT_SECRETS}' não encontrado.")
+                print("   Faça o download em: Google Cloud Console → APIs & Serviços → Credenciais")
+                sys.exit(1)
+            flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRETS), SCOPES)
+            creds = flow.run_local_server(port=0)
+        TOKEN_FILE.write_text(creds.to_json())
+    return creds
+
+
+def build_youtube(creds: Credentials):
+    return build("youtube", "v3", credentials=creds)
+
+
+# ─── Configuração Local ───────────────────────────────────────────────────────
+
+def load_config() -> dict:
+    if not CONFIG_FILE.exists():
+        print("\n📋 Primeira execução: configuração inicial")
+        playlist_id = input("   ID da sua playlist do YouTube (da URL ?list=...): ").strip()
+        config = {"playlist_id": playlist_id}
+        CONFIG_FILE.write_text(json.dumps(config, indent=2))
+        print(f"   ✅ Salvo em {CONFIG_FILE}\n")
+        return config
+    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+
+
+def load_channels() -> dict:
+    if not CHANNELS_FILE.exists():
+        return {}
+    return json.loads(CHANNELS_FILE.read_text(encoding="utf-8"))
+
+
+def save_channels(channels: dict) -> None:
+    CHANNELS_FILE.write_text(
+        json.dumps(channels, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+# ─── YouTube API ──────────────────────────────────────────────────────────────
+
+def get_playlist_items(youtube, playlist_id: str) -> list[dict]:
+    """Busca todos os itens de uma playlist (lida com paginação)."""
+    items = []
+    page_token = None
+    while True:
+        resp = youtube.playlistItems().list(
+            part="snippet,contentDetails",
+            playlistId=playlist_id,
+            maxResults=50,
+            pageToken=page_token,
+        ).execute()
+        items.extend(resp.get("items", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return items
+
+
+def get_video_details(youtube, video_ids: list[str]) -> dict:
+    """Busca detalhes de vídeos em lotes de 50 (limite da API)."""
+    details = {}
+    for i in range(0, len(video_ids), 50):
+        batch = video_ids[i : i + 50]
+        resp = youtube.videos().list(
+            part="snippet",
+            id=",".join(batch),
+        ).execute()
+        for item in resp.get("items", []):
+            details[item["id"]] = item["snippet"]
+    return details
+
+
+# ─── Detecção de Idioma ───────────────────────────────────────────────────────
+
+_LANG_MAP = {
+    "pt": "pt", "pt-br": "pt", "pt-pt": "pt", "por": "pt",
+    "en": "en", "en-us": "en", "en-gb": "en", "eng": "en",
+}
+
+def detect_language(title: str, api_lang: str | None = None) -> str:
+    """
+    Prioridade:
+    1. Campo defaultAudioLanguage da API do YouTube
+    2. langdetect no título (se disponível)
+    3. Padrão: 'en'
+    """
+    if api_lang:
+        normalized = api_lang.lower()
+        if normalized in _LANG_MAP:
+            return _LANG_MAP[normalized]
+
+    if LANGDETECT_AVAILABLE and title:
+        try:
+            detected = detect(title)
+            if detected == "pt":
+                return "pt"
+        except LangDetectException:
+            pass
+
+    return "en"
+
+
+# ─── Sugestão de Categoria ────────────────────────────────────────────────────
+
+def suggest_category(channel_name: str, sample_title: str = "") -> str:
+    """Pontua cada categoria por palavras-chave no nome do canal + título."""
+    text = (channel_name + " " + sample_title).lower()
+    scores = {cat: 0 for cat in CATEGORY_ORDER}
+
+    for cat, keywords in CATEGORY_KEYWORDS.items():
+        for kw in keywords:
+            if kw in text:
+                scores[cat] += 1
+
+    best = max(scores, key=lambda c: scores[c])
+    return best if scores[best] > 0 else "Variados"
+
+
+# ─── Revisão Interativa ───────────────────────────────────────────────────────
+
+def review_channel(channel_name: str, sample_title: str, sample_lang: str) -> tuple[str, str]:
+    """Exibe sugestão e permite que o usuário confirme ou corrija."""
+    suggested_cat = suggest_category(channel_name, sample_title)
+
+    print(f"\n{'─' * 62}")
+    print(f"  🆕 Canal    : {channel_name}")
+    print(f"  📹 Título   : {sample_title[:70]}")
+    print(f"  🔍 Sugestão : [{suggested_cat}]  [{sample_lang}]")
+
+    # — Categoria —
+    print("\n  Categorias:")
+    for i, cat in enumerate(CATEGORY_ORDER, 1):
+        marker = "→" if cat == suggested_cat else " "
+        print(f"    {marker} {i}. {cat}")
+
+    while True:
+        choice = input(
+            f"\n  Categoria [1–{len(CATEGORY_ORDER)}, Enter = '{suggested_cat}']: "
+        ).strip()
+        if choice == "":
+            category = suggested_cat
+            break
+        if choice.isdigit() and 1 <= int(choice) <= len(CATEGORY_ORDER):
+            category = CATEGORY_ORDER[int(choice) - 1]
+            break
+        print("  ⚠️  Escolha inválida.")
+
+    # — Idioma —
+    lang_labels = [("pt", "Português"), ("en", "English")]
+    print("\n  Idioma:")
+    for i, (code, label) in enumerate(lang_labels, 1):
+        marker = "→" if code == sample_lang else " "
+        print(f"    {marker} {i}. {label}")
+
+    while True:
+        choice = input(f"\n  Idioma [1–2, Enter = '{sample_lang}']: ").strip()
+        if choice == "":
+            language = sample_lang
+            break
+        elif choice in ("1", "2"):
+            language = lang_labels[int(choice) - 1][0]
+            break
+        print("  ⚠️  Escolha inválida.")
+
+    print(f"\n  ✅ {channel_name}  →  {category} / {language}")
+    return category, language
+
+
+# ─── Ordenação ────────────────────────────────────────────────────────────────
+
+def sort_key(video: dict, channels: dict) -> tuple:
+    ch = channels.get(video["channel_id"], {})
+    category = ch.get("category", "Variados")
+    language = ch.get("language", "en")
+
+    cat_index  = CATEGORY_ORDER.index(category) if category in CATEGORY_ORDER else len(CATEGORY_ORDER)
+    lang_index = 0 if language == "pt" else 1
+    chan_name  = ch.get("name", video["channel_name"]).lower()
+    published  = video["published_at"]
+
+    return (cat_index, lang_index, chan_name, published)
+
+
+# ─── Reordenação da Playlist ──────────────────────────────────────────────────
+
+def orders_match(current_ids: list[str], sorted_videos: list[dict]) -> bool:
+    """Verifica se a playlist já está na ordem correta."""
+    sorted_ids = [v["video_id"] for v in sorted_videos]
+    return current_ids == sorted_ids
+
+
+def reorder_playlist(youtube, playlist_id: str, sorted_videos: list[dict],
+                     item_id_map: dict[str, str]) -> None:
+    """
+    Reordena a playlist via delete + re-insert.
+    Custo de quota: ~100 unidades por vídeo (50 delete + 50 insert).
+    Para playlists grandes (100+ vídeos) pode atingir o limite diário de 10.000.
+    """
+    total = len(sorted_videos)
+    print(f"\n🔄 Reordenando {total} vídeos na playlist...")
+    print("   ⚠️  Isso usa ~100 unidades de quota por vídeo.")
+
+    # Etapa 1: remover todos os itens
+    print(f"\n   [1/2] Removendo {total} itens...")
+    for i, video in enumerate(sorted_videos, 1):
+        item_id = item_id_map[video["video_id"]]
+        try:
+            youtube.playlistItems().delete(id=item_id).execute()
+        except HttpError as e:
+            print(f"   ⚠️  Erro ao remover '{video['title'][:40]}': {e}")
+        if i % 10 == 0:
+            print(f"      {i}/{total} removidos...")
+
+    # Etapa 2: reinserir na ordem correta
+    print(f"\n   [2/2] Reinserindo {total} itens em ordem...")
+    for i, video in enumerate(sorted_videos):
+        try:
+            youtube.playlistItems().insert(
+                part="snippet",
+                body={
+                    "snippet": {
+                        "playlistId": playlist_id,
+                        "resourceId": {
+                            "kind": "youtube#video",
+                            "videoId": video["video_id"],
+                        },
+                        "position": i,
+                    }
+                },
+            ).execute()
+        except HttpError as e:
+            print(f"   ⚠️  Erro ao inserir '{video['title'][:40]}': {e}")
+
+        if (i + 1) % 10 == 0 or (i + 1) == total:
+            print(f"      {i + 1}/{total} inseridos...")
+
+    print("\n✅ Playlist reordenada com sucesso!")
+
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    print("🎬  YouTube Queue Organizer\n")
+
+    creds   = get_credentials()
+    youtube = build_youtube(creds)
+    config  = load_config()
+    playlist_id = config["playlist_id"]
+    channels = load_channels()
+
+    # ── Buscar itens da playlist ──────────────────────────────────────────────
+    print(f"📥 Buscando itens da playlist...")
+    playlist_items = get_playlist_items(youtube, playlist_id)
+
+    if not playlist_items:
+        print("   Playlist vazia. Nada a fazer.")
+        return
+
+    print(f"   {len(playlist_items)} vídeos encontrados.")
+
+    video_ids = [item["contentDetails"]["videoId"] for item in playlist_items]
+
+    # ── Buscar detalhes dos vídeos ────────────────────────────────────────────
+    print("📡 Buscando metadados dos vídeos...")
+    video_details = get_video_details(youtube, video_ids)
+
+    # ── Montar lista de vídeos e identificar canais novos ─────────────────────
+    videos: list[dict] = []
+    new_channels: dict[str, dict] = {}  # channel_id → info para revisão
+    item_id_map: dict[str, str] = {}    # video_id → playlistItem id
+
+    for item in playlist_items:
+        video_id = item["contentDetails"]["videoId"]
+        item_id_map[video_id] = item["id"]
+
+        snippet = video_details.get(video_id)
+        if not snippet:
+            print(f"   ⚠️  Vídeo {video_id} indisponível (privado/removido), ignorado.")
+            continue
+
+        channel_id   = snippet["channelId"]
+        channel_name = snippet["channelTitle"]
+        title        = snippet["title"]
+        published_at = snippet["publishedAt"]
+        api_lang     = snippet.get("defaultAudioLanguage")
+
+        videos.append({
+            "video_id":     video_id,
+            "title":        title,
+            "channel_id":   channel_id,
+            "channel_name": channel_name,
+            "published_at": published_at,
+        })
+
+        # Registrar canal novo (apenas o primeiro vídeo como amostra)
+        if channel_id not in channels and channel_id not in new_channels:
+            new_channels[channel_id] = {
+                "name":         channel_name,
+                "sample_title": title,
+                "sample_lang":  detect_language(title, api_lang),
+            }
+
+    # ── Revisão de canais novos ───────────────────────────────────────────────
+    if new_channels:
+        print(f"\n🔍 {len(new_channels)} canal(is) novo(s) para classificar:")
+        for channel_id, info in new_channels.items():
+            category, language = review_channel(
+                info["name"], info["sample_title"], info["sample_lang"]
+            )
+            channels[channel_id] = {
+                "name":     info["name"],
+                "category": category,
+                "language": language,
+            }
+        save_channels(channels)
+        print(f"\n💾 Mapeamentos salvos em {CHANNELS_FILE}")
+    else:
+        print("✅ Todos os canais já classificados.")
+
+    # ── Ordenar ───────────────────────────────────────────────────────────────
+    sorted_videos = sorted(videos, key=lambda v: sort_key(v, channels))
+    current_order = [item["contentDetails"]["videoId"] for item in playlist_items
+                     if item["contentDetails"]["videoId"] in video_details]
+
+    # ── Preview ───────────────────────────────────────────────────────────────
+    print(f"\n{'═' * 62}")
+    print("📋  Preview da nova ordem:")
+    print(f"{'═' * 62}")
+    current_section = None
+    for i, v in enumerate(sorted_videos):
+        ch = channels.get(v["channel_id"], {})
+        section = f"{ch.get('category', '?')}  /  {ch.get('language', '?').upper()}"
+        if section != current_section:
+            print(f"\n  ── {section} ──")
+            current_section = section
+        print(f"  {i + 1:3}.  [{v['channel_name'][:25]:<25}]  {v['title'][:45]}")
+    print()
+
+    # ── Verificar se já está ordenado ────────────────────────────────────────
+    if orders_match(current_order, sorted_videos):
+        print("✅ Playlist já está na ordem correta. Nenhuma alteração necessária.")
+        return
+
+    # ── Confirmar e aplicar ───────────────────────────────────────────────────
+    confirm = input("Aplicar esta ordem na sua playlist do YouTube? [s/N]: ").strip().lower()
+    if confirm not in ("s", "sim", "y", "yes"):
+        print("Cancelado. Nenhuma alteração feita.")
+        return
+
+    reorder_playlist(youtube, playlist_id, sorted_videos, item_id_map)
+
+
+if __name__ == "__main__":
+    main()
