@@ -30,39 +30,7 @@ except ImportError:
 
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 
-CATEGORY_ORDER = ["Comida", "Cinema", "Business", "Café", "Variados", "Tecnologia"]
-
-# Palavras-chave para sugestão automática de categoria
-CATEGORY_KEYWORDS: dict[str, list[str]] = {
-    "Comida": [
-        "food", "recipe", "cook", "chef", "restaurant", "eat", "taste", "cuisine",
-        "kitchen", "bake", "grill", "bbq", "burger", "pizza", "sushi", "vegan",
-        "comida", "receita", "cozinha", "culinária", "gastronomia", "restaurante",
-        "comer", "prato", "sabor", "churrasco", "hamburguer", "confeitaria",
-    ],
-    "Cinema": [
-        "movie", "film", "cinema", "review", "trailer", "series", "tv", "actor",
-        "director", "hollywood", "netflix", "streaming", "disney", "anime",
-        "filme", "série", "ator", "crítica", "resenha", "assistir", "temporada",
-    ],
-    "Business": [
-        "business", "startup", "entrepreneur", "marketing", "finance", "invest",
-        "money", "sales", "management", "leadership", "strategy", "growth", "stock",
-        "negócio", "empreendedor", "finanças", "investimento", "vendas", "empresa",
-        "gestão", "renda", "lucro", "mercado",
-    ],
-    "Café": [
-        "coffee", "espresso", "barista", "brew", "latte", "cappuccino", "mocha",
-        "aeropress", "chemex", "v60", "dripper", "roast",
-        "café", "xícara", "grão", "torrefação", "coador", "extração",
-    ],
-    "Tecnologia": [
-        "tech", "technology", "programming", "software", "hardware", "coding",
-        "developer", "linux", "python", "javascript", "typescript", "ai", "llm",
-        "machine learning", "cloud", "devops", "github", "terminal", "keyboard",
-        "tecnologia", "programação", "desenvolvimento", "computador", "teclado",
-    ],
-}
+# Categorias e palavras-chave são carregadas do config.json (ver load_config).
 
 # ─── Caminhos ─────────────────────────────────────────────────────────────────
 
@@ -99,15 +67,77 @@ def build_youtube(creds: Credentials):
 
 # ─── Configuração Local ───────────────────────────────────────────────────────
 
+_DEFAULT_CATEGORIES: list[str] = [
+    "Comida", "Cinema", "Business", "Café", "Variados", "Tecnologia"
+]
+
+_DEFAULT_KEYWORDS: dict[str, list[str]] = {
+    "Comida": [
+        "food", "recipe", "cook", "chef", "restaurant", "eat", "taste", "cuisine",
+        "kitchen", "bake", "grill", "bbq", "burger", "pizza", "sushi", "vegan",
+        "comida", "receita", "cozinha", "culinária", "gastronomia", "restaurante",
+        "comer", "prato", "sabor", "churrasco", "hamburguer", "confeitaria"
+    ],
+    "Cinema": [
+        "movie", "film", "cinema", "review", "trailer", "series", "tv", "actor",
+        "director", "hollywood", "netflix", "streaming", "disney", "anime",
+        "filme", "série", "ator", "crítica", "resenha", "assistir", "temporada"
+    ],
+    "Business": [
+        "business", "startup", "entrepreneur", "marketing", "finance", "invest",
+        "money", "sales", "management", "leadership", "strategy", "growth", "stock",
+        "negócio", "empreendedor", "finanças", "investimento", "vendas", "empresa",
+        "gestão", "renda", "lucro", "mercado"
+    ],
+    "Café": [
+        "coffee", "espresso", "barista", "brew", "latte", "cappuccino", "mocha",
+        "aeropress", "chemex", "v60", "dripper", "roast",
+        "café", "xícara", "grão", "torrefação", "coador", "extração"
+    ],
+    "Variados": [],
+    "Tecnologia": [
+        "tech", "technology", "programming", "software", "hardware", "coding",
+        "developer", "linux", "python", "javascript", "typescript", "ai", "llm",
+        "machine learning", "cloud", "devops", "github", "terminal", "keyboard",
+        "tecnologia", "programação", "desenvolvimento", "computador", "teclado"
+    ]
+}
+
+
 def load_config() -> dict:
     if not CONFIG_FILE.exists():
         print("\n📋 Primeira execução: configuração inicial")
         playlist_id = input("   ID da sua playlist do YouTube (da URL ?list=...): ").strip()
-        config = {"playlist_id": playlist_id}
-        CONFIG_FILE.write_text(json.dumps(config, indent=2))
+        config = {
+            "playlist_id": playlist_id,
+            "category_order": _DEFAULT_CATEGORIES,
+            "category_keywords": _DEFAULT_KEYWORDS,
+        }
+        CONFIG_FILE.write_text(json.dumps(config, indent=2, ensure_ascii=False))
         print(f"   ✅ Salvo em {CONFIG_FILE}\n")
         return config
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+
+    config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+
+    # Migração: adicionar chaves ausentes em configs antigas
+    changed = False
+    if "category_order" not in config:
+        config["category_order"] = _DEFAULT_CATEGORIES
+        changed = True
+    if "category_keywords" not in config:
+        config["category_keywords"] = _DEFAULT_KEYWORDS
+        changed = True
+    if changed:
+        CONFIG_FILE.write_text(json.dumps(config, indent=2, ensure_ascii=False))
+        print("   ℹ️  config.json atualizado com campos de categorias.\n")
+
+    # Validação
+    order = config["category_order"]
+    if not isinstance(order, list) or len(order) == 0:
+        print("❌ 'category_order' no config.json deve ser uma lista não vazia.")
+        sys.exit(1)
+
+    return config
 
 
 def load_channels() -> dict:
@@ -188,25 +218,32 @@ def detect_language(title: str, api_lang: str | None = None) -> str:
 
 # ─── Sugestão de Categoria ────────────────────────────────────────────────────
 
-def suggest_category(channel_name: str, sample_title: str = "") -> str:
+def suggest_category(channel_name: str, sample_title: str,
+                     category_order: list[str],
+                     category_keywords: dict[str, list[str]]) -> str:
     """Pontua cada categoria por palavras-chave no nome do canal + título."""
     text = (channel_name + " " + sample_title).lower()
-    scores = {cat: 0 for cat in CATEGORY_ORDER}
+    scores = {cat: 0 for cat in category_order}
 
-    for cat, keywords in CATEGORY_KEYWORDS.items():
+    for cat, keywords in category_keywords.items():
+        if cat not in scores:
+            continue
         for kw in keywords:
             if kw in text:
                 scores[cat] += 1
 
     best = max(scores, key=lambda c: scores[c])
-    return best if scores[best] > 0 else "Variados"
+    # Fallback: última categoria da lista (convencionalmente a mais genérica)
+    return best if scores[best] > 0 else category_order[-1]
 
 
 # ─── Revisão Interativa ───────────────────────────────────────────────────────
 
-def review_channel(channel_name: str, sample_title: str, sample_lang: str) -> tuple[str, str]:
+def review_channel(channel_name: str, sample_title: str, sample_lang: str,
+                   category_order: list[str],
+                   category_keywords: dict[str, list[str]]) -> tuple[str, str]:
     """Exibe sugestão e permite que o usuário confirme ou corrija."""
-    suggested_cat = suggest_category(channel_name, sample_title)
+    suggested_cat = suggest_category(channel_name, sample_title, category_order, category_keywords)
 
     print(f"\n{'─' * 62}")
     print(f"  🆕 Canal    : {channel_name}")
@@ -215,19 +252,19 @@ def review_channel(channel_name: str, sample_title: str, sample_lang: str) -> tu
 
     # — Categoria —
     print("\n  Categorias:")
-    for i, cat in enumerate(CATEGORY_ORDER, 1):
+    for i, cat in enumerate(category_order, 1):
         marker = "→" if cat == suggested_cat else " "
         print(f"    {marker} {i}. {cat}")
 
     while True:
         choice = input(
-            f"\n  Categoria [1–{len(CATEGORY_ORDER)}, Enter = '{suggested_cat}']: "
+            f"\n  Categoria [1–{len(category_order)}, Enter = '{suggested_cat}']: "
         ).strip()
         if choice == "":
             category = suggested_cat
             break
-        if choice.isdigit() and 1 <= int(choice) <= len(CATEGORY_ORDER):
-            category = CATEGORY_ORDER[int(choice) - 1]
+        if choice.isdigit() and 1 <= int(choice) <= len(category_order):
+            category = category_order[int(choice) - 1]
             break
         print("  ⚠️  Escolha inválida.")
 
@@ -254,12 +291,12 @@ def review_channel(channel_name: str, sample_title: str, sample_lang: str) -> tu
 
 # ─── Ordenação ────────────────────────────────────────────────────────────────
 
-def sort_key(video: dict, channels: dict) -> tuple:
+def sort_key(video: dict, channels: dict, category_order: list[str]) -> tuple:
     ch = channels.get(video["channel_id"], {})
-    category = ch.get("category", "Variados")
+    category = ch.get("category", category_order[-1])
     language = ch.get("language", "en")
 
-    cat_index  = CATEGORY_ORDER.index(category) if category in CATEGORY_ORDER else len(CATEGORY_ORDER)
+    cat_index  = category_order.index(category) if category in category_order else len(category_order)
     lang_index = 0 if language == "pt" else 1
     chan_name  = ch.get("name", video["channel_name"]).lower()
     published  = video["published_at"]
@@ -331,7 +368,9 @@ def main() -> None:
     creds   = get_credentials()
     youtube = build_youtube(creds)
     config  = load_config()
-    playlist_id = config["playlist_id"]
+    playlist_id      = config["playlist_id"]
+    category_order   = config["category_order"]
+    category_keywords = config["category_keywords"]
     channels = load_channels()
 
     # ── Buscar itens da playlist ──────────────────────────────────────────────
@@ -391,7 +430,8 @@ def main() -> None:
         print(f"\n🔍 {len(new_channels)} canal(is) novo(s) para classificar:")
         for channel_id, info in new_channels.items():
             category, language = review_channel(
-                info["name"], info["sample_title"], info["sample_lang"]
+                info["name"], info["sample_title"], info["sample_lang"],
+                category_order, category_keywords,
             )
             channels[channel_id] = {
                 "name":     info["name"],
@@ -404,7 +444,7 @@ def main() -> None:
         print("✅ Todos os canais já classificados.")
 
     # ── Ordenar ───────────────────────────────────────────────────────────────
-    sorted_videos = sorted(videos, key=lambda v: sort_key(v, channels))
+    sorted_videos = sorted(videos, key=lambda v: sort_key(v, channels, category_order))
     current_order = [item["contentDetails"]["videoId"] for item in playlist_items
                      if item["contentDetails"]["videoId"] in video_details]
 

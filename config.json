@@ -1,3 +1,42 @@
 {
-  "playlist_id": "PLC3-QjOiSWOc"
+  "playlist_id": "PLC3-QjOiSWOc",
+  "category_order": [
+    "Comida",
+    "Cinema",
+    "Business",
+    "Café",
+    "Variados",
+    "Tecnologia"
+  ],
+  "category_keywords": {
+    "Comida": [
+      "food", "recipe", "cook", "chef", "restaurant", "eat", "taste", "cuisine",
+      "kitchen", "bake", "grill", "bbq", "burger", "pizza", "sushi", "vegan",
+      "comida", "receita", "cozinha", "culinária", "gastronomia", "restaurante",
+      "comer", "prato", "sabor", "churrasco", "hamburguer", "confeitaria"
+    ],
+    "Cinema": [
+      "movie", "film", "cinema", "review", "trailer", "series", "tv", "actor",
+      "director", "hollywood", "netflix", "streaming", "disney", "anime",
+      "filme", "série", "ator", "crítica", "resenha", "assistir", "temporada"
+    ],
+    "Business": [
+      "business", "startup", "entrepreneur", "marketing", "finance", "invest",
+      "money", "sales", "management", "leadership", "strategy", "growth", "stock",
+      "negócio", "empreendedor", "finanças", "investimento", "vendas", "empresa",
+      "gestão", "renda", "lucro", "mercado"
+    ],
+    "Café": [
+      "coffee", "espresso", "barista", "brew", "latte", "cappuccino", "mocha",
+      "aeropress", "chemex", "v60", "dripper", "roast",
+      "café", "xícara", "grão", "torrefação", "coador", "extração"
+    ],
+    "Variados": [],
+    "Tecnologia": [
+      "tech", "technology", "programming", "software", "hardware", "coding",
+      "developer", "linux", "python", "javascript", "typescript", "ai", "llm",
+      "machine learning", "cloud", "devops", "github", "terminal", "keyboard",
+      "tecnologia", "programação", "desenvolvimento", "computador", "teclado"
+    ]
+  }
 }
