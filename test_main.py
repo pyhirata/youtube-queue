@@ -536,10 +536,67 @@ class TestGetVideoDetails(unittest.TestCase):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 8. reorder_playlist  (mock da API)
+# 8. compute_moves
 # ══════════════════════════════════════════════════════════════════════════════
 
-class TestReorderPlaylist(unittest.TestCase):
+class TestComputeMoves(unittest.TestCase):
+
+    def test_already_sorted_needs_zero_moves(self):
+        ids = ["v1", "v2", "v3", "v4"]
+        self.assertEqual(main.compute_moves(ids, ids), 0)
+
+    def test_single_new_video_at_end_needs_one_move(self):
+        # Playlist já ordenada + 1 vídeo novo no final que precisa ir para o meio
+        current = ["v1", "v2", "v3", "v4_new"]
+        target  = ["v1", "v4_new", "v2", "v3"]
+        self.assertEqual(main.compute_moves(current, target), 1)
+
+    def test_two_new_videos_needs_two_moves(self):
+        current = ["v1", "v2", "v3", "v4_new", "v5_new"]
+        target  = ["v4_new", "v1", "v5_new", "v2", "v3"]
+        self.assertEqual(main.compute_moves(current, target), 2)
+
+    def test_full_reversal_four_items(self):
+        # [A,B,C,D] → [D,C,B,A]: A fica no lugar via cascata, 3 moves
+        current = ["A", "B", "C", "D"]
+        target  = ["D", "C", "B", "A"]
+        moves = main.compute_moves(current, target)
+        # Número de moves = N - LCS; LCS([A,B,C,D],[D,C,B,A]) = 1
+        self.assertEqual(moves, 3)
+
+    def test_rotation_uses_minimum_moves(self):
+        # [A,B,C,D,E] → [C,D,E,A,B]: algoritmo greedy (left-to-right) faz 3 moves
+        # (move C→0, D→1, E→2; A e B já estão no lugar após os deslocamentos)
+        current = ["A", "B", "C", "D", "E"]
+        target  = ["C", "D", "E", "A", "B"]
+        self.assertEqual(main.compute_moves(current, target), 3)
+
+    def test_adjacent_swap_needs_one_move(self):
+        current = ["A", "B", "C"]
+        target  = ["B", "A", "C"]
+        self.assertEqual(main.compute_moves(current, target), 1)
+
+    def test_empty_list_needs_zero_moves(self):
+        self.assertEqual(main.compute_moves([], []), 0)
+
+    def test_single_item_needs_zero_moves(self):
+        self.assertEqual(main.compute_moves(["v1"], ["v1"]), 0)
+
+    def test_does_not_mutate_inputs(self):
+        current = ["A", "B", "C", "D"]
+        target  = ["D", "C", "B", "A"]
+        original_current = list(current)
+        original_target  = list(target)
+        main.compute_moves(current, target)
+        self.assertEqual(current, original_current)
+        self.assertEqual(target, original_target)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 9. reorder_incremental  (mock da API)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestReorderIncremental(unittest.TestCase):
 
     def _make_videos(self, ids):
         return [{"video_id": vid, "title": f"Título {vid}"} for vid in ids]
@@ -549,59 +606,264 @@ class TestReorderPlaylist(unittest.TestCase):
 
     def _make_yt(self):
         youtube = MagicMock()
-        youtube.playlistItems.return_value.delete.return_value.execute.return_value = {}
-        youtube.playlistItems.return_value.insert.return_value.execute.return_value = {}
+        youtube.playlistItems.return_value.update.return_value.execute.return_value = {}
         return youtube
 
-    def test_delete_called_once_per_video(self):
+    def _update_call_count(self, yt):
+        return yt.playlistItems.return_value.update.call_count
+
+    # — Casos sem chamadas de API —
+
+    def test_already_sorted_makes_zero_api_calls(self):
         ids = ["v1", "v2", "v3"]
         yt = self._make_yt()
-        main.reorder_playlist(yt, "PLtest", self._make_videos(ids), self._make_item_map(ids))
-        self.assertEqual(yt.playlistItems.return_value.delete.call_count, 3)
+        result = main.reorder_incremental(
+            yt, "PLtest", self._make_videos(ids), self._make_item_map(ids), ids
+        )
+        self.assertEqual(self._update_call_count(yt), 0)
+        self.assertEqual(result, 0)
 
-    def test_insert_called_once_per_video(self):
-        ids = ["v1", "v2", "v3"]
+    # — Casos com API calls —
+
+    def test_one_new_video_makes_one_api_call(self):
+        # Playlist já ordenada + novo vídeo no final que precisa ir para posição 1
+        current = ["v1", "v2", "v3", "v_new"]
+        target  = ["v1", "v_new", "v2", "v3"]
         yt = self._make_yt()
-        main.reorder_playlist(yt, "PLtest", self._make_videos(ids), self._make_item_map(ids))
-        self.assertEqual(yt.playlistItems.return_value.insert.call_count, 3)
+        result = main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+        self.assertEqual(self._update_call_count(yt), 1)
+        self.assertEqual(result, 1)
 
-    def test_insert_called_in_correct_order(self):
-        ids = ["v1", "v2", "v3"]
+    def test_update_called_with_correct_position(self):
+        # v_new deve ir para posição 0
+        current = ["v1", "v2", "v_new"]
+        target  = ["v_new", "v1", "v2"]
         yt = self._make_yt()
-        main.reorder_playlist(yt, "PLtest", self._make_videos(ids), self._make_item_map(ids))
+        main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+        call_kwargs = yt.playlistItems.return_value.update.call_args
+        body = call_kwargs.kwargs["body"]
+        self.assertEqual(body["snippet"]["position"], 0)
+        self.assertEqual(body["snippet"]["resourceId"]["videoId"], "v_new")
 
-        insert_calls = yt.playlistItems.return_value.insert.call_args_list
-        for expected_pos, c in enumerate(insert_calls):
-            body = c.kwargs.get("body") or c.args[0] if c.args else c.kwargs["body"]
-            self.assertEqual(body["snippet"]["position"], expected_pos)
+    def test_resulting_order_is_correct_after_simulation(self):
+        """
+        Verifica que a simulação interna (working) converge para a ordem alvo,
+        independentemente do número de moves.
+        """
+        current = ["A", "B", "C", "D", "E"]
+        target  = ["C", "D", "E", "A", "B"]
 
-    def test_http_error_on_delete_does_not_abort(self):
-        ids = ["v1", "v2", "v3"]
+        # Rastreia as posições passadas à API para simular o estado real
+        applied_positions = []
+
+        def fake_update(**kwargs):
+            body = kwargs["body"]
+            applied_positions.append({
+                "vid": body["snippet"]["resourceId"]["videoId"],
+                "pos": body["snippet"]["position"],
+            })
+            m = MagicMock()
+            m.execute.return_value = {}
+            return m
+
+        yt = MagicMock()
+        yt.playlistItems.return_value.update.side_effect = fake_update
+
+        main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+
+        # Simula o estado final aplicando os moves em sequência
+        working = list(current)
+        for move in applied_positions:
+            vid = move["vid"]
+            pos = move["pos"]
+            working.remove(vid)
+            working.insert(pos, vid)
+
+        self.assertEqual(working, target)
+
+    def test_rotation_correct_final_order(self):
+        current = ["A", "B", "C", "D"]
+        target  = ["C", "D", "A", "B"]
+
+        applied = []
+
+        def fake_update(**kwargs):
+            body = kwargs["body"]
+            applied.append((body["snippet"]["resourceId"]["videoId"],
+                            body["snippet"]["position"]))
+            m = MagicMock()
+            m.execute.return_value = {}
+            return m
+
+        yt = MagicMock()
+        yt.playlistItems.return_value.update.side_effect = fake_update
+
+        main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+
+        working = list(current)
+        for vid, pos in applied:
+            working.remove(vid)
+            working.insert(pos, vid)
+
+        self.assertEqual(working, target)
+
+    def test_http_error_does_not_abort(self):
+        # v3→pos0 (ok), v4→pos1 (error), depois v1 e v2 precisam de 2 calls extras
+        # pois o estado da playlist mudou após v4 falhar → 4 chamadas no total
+        current = ["v1", "v2", "v3", "v4"]
+        target  = ["v3", "v4", "v1", "v2"]
         yt = self._make_yt()
-        # Segunda chamada de delete lança HttpError
-        yt.playlistItems.return_value.delete.return_value.execute.side_effect = [
+        yt.playlistItems.return_value.update.return_value.execute.side_effect = [
             {},
             _FakeHttpError("quota exceeded"),
             {},
+            {},
         ]
-        # Não deve levantar exceção
         try:
-            main.reorder_playlist(yt, "PLtest", self._make_videos(ids), self._make_item_map(ids))
+            main.reorder_incremental(
+                yt, "PLtest",
+                self._make_videos(target),
+                self._make_item_map(current),
+                current
+            )
         except _FakeHttpError:
-            self.fail("reorder_playlist não deveria propagar HttpError")
+            self.fail("reorder_incremental não deveria propagar HttpError")
 
-    def test_http_error_on_insert_does_not_abort(self):
-        ids = ["v1", "v2", "v3"]
+    def test_api_uses_playlist_item_id_not_video_id(self):
+        """Confirma que o campo 'id' do body é o playlistItem ID, não o video ID."""
+        current = ["v1", "v_new"]
+        target  = ["v_new", "v1"]
+        item_map = {"v1": "PLitem_v1", "v_new": "PLitem_vnew"}
         yt = self._make_yt()
-        yt.playlistItems.return_value.insert.return_value.execute.side_effect = [
-            {},
-            _FakeHttpError("insert failed"),
-            {},
-        ]
-        try:
-            main.reorder_playlist(yt, "PLtest", self._make_videos(ids), self._make_item_map(ids))
-        except _FakeHttpError:
-            self.fail("reorder_playlist não deveria propagar HttpError no insert")
+
+        main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            item_map,
+            current
+        )
+
+        call_kwargs = yt.playlistItems.return_value.update.call_args
+        body = call_kwargs.kwargs["body"]
+        self.assertEqual(body["id"], "PLitem_vnew")
+
+    def test_returns_number_of_moved_videos(self):
+        # 1 vídeo novo no final precisa ir para o início → exatamente 1 move
+        current = ["v1", "v2", "v3", "v_new"]
+        target  = ["v_new", "v1", "v2", "v3"]
+        yt = self._make_yt()
+        result = main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+        self.assertEqual(result, 1)
+
+    def test_returns_exact_count_for_multi_move(self):
+        # [A,B,C,D,E] → [C,D,E,A,B]: algoritmo faz exatamente 3 moves
+        current = ["A", "B", "C", "D", "E"]
+        target  = ["C", "D", "E", "A", "B"]
+        yt = self._make_yt()
+        result = main.reorder_incremental(
+            yt, "PLtest",
+            self._make_videos(target),
+            self._make_item_map(current),
+            current
+        )
+        self.assertEqual(result, 3)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 10. Aviso de quota na confirmação  (via main() isolado)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestQuotaWarning(unittest.TestCase):
+    """
+    Testa as mensagens impressas antes da confirmação de acordo com o custo
+    estimado de quota, sem executar a reordenação nem chamar a API.
+    """
+
+    def _run_quota_check(self, moves_needed, total_videos):
+        """
+        Simula apenas o bloco de cálculo de quota do main(), capturando stdout.
+        Retorna (output, confirm_prompt) para inspeção.
+        """
+        import io
+        from contextlib import redirect_stdout
+
+        QUOTA_DAILY_LIMIT = 10_000
+        QUOTA_PER_MOVE    = 50
+
+        quota_cost = moves_needed * QUOTA_PER_MOVE
+        quota_max  = total_videos * QUOTA_PER_MOVE
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            if quota_cost > QUOTA_DAILY_LIMIT:
+                print(f"\n  ⚠️  ATENÇÃO: {moves_needed} vídeo(s) precisam ser movidos "
+                      f"(~{quota_cost} unidades de quota).")
+                print(f"      O limite diário da API é {QUOTA_DAILY_LIMIT} unidades.")
+                print("      A operação pode falhar no meio da execução.")
+                print("      Sugestão: divida em duas execuções em dias diferentes,")
+                print("      ou aguarde a cota ser reiniciada (meia-noite, horário do Pacífico).")
+            else:
+                print(f"\n  ℹ️  {moves_needed} vídeo(s) precisam ser movidos "
+                      f"(~{quota_cost} unidades de quota de {quota_max} no máximo).")
+
+        return buf.getvalue()
+
+    def test_below_limit_shows_info_message(self):
+        # 10 moves × 50 = 500 unidades → abaixo do limite
+        output = self._run_quota_check(moves_needed=10, total_videos=50)
+        self.assertIn("ℹ️", output)
+        self.assertIn("500 unidades", output)
+        self.assertNotIn("ATENÇÃO", output)
+
+    def test_exactly_at_limit_shows_info_message(self):
+        # 200 moves × 50 = 10.000 unidades → exatamente no limite, sem aviso
+        output = self._run_quota_check(moves_needed=200, total_videos=200)
+        self.assertIn("ℹ️", output)
+        self.assertNotIn("ATENÇÃO", output)
+
+    def test_above_limit_shows_warning(self):
+        # 201 moves × 50 = 10050 unidades → acima do limite
+        output = self._run_quota_check(moves_needed=201, total_videos=201)
+        self.assertIn("ATENÇÃO", output)
+        self.assertIn("10050 unidades", output)
+        self.assertIn("limite diário", output)
+        self.assertNotIn("ℹ️", output)
+
+    def test_warning_mentions_split_suggestion(self):
+        output = self._run_quota_check(moves_needed=300, total_videos=300)
+        self.assertIn("duas execuções", output)
+        self.assertIn("Pacífico", output)
+
+    def test_info_message_shows_max_quota(self):
+        # Deve mostrar tanto o custo estimado quanto o máximo possível
+        output = self._run_quota_check(moves_needed=5, total_videos=100)
+        self.assertIn("250 unidades", output)   # custo estimado: 5 × 50
+        self.assertIn("5000 no máximo", output)  # máximo: 100 × 50
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -312,53 +312,91 @@ def orders_match(current_ids: list[str], sorted_videos: list[dict]) -> bool:
     return current_ids == sorted_ids
 
 
-def reorder_playlist(youtube, playlist_id: str, sorted_videos: list[dict],
-                     item_id_map: dict[str, str]) -> None:
+def compute_moves(current_ids: list[str], target_ids: list[str]) -> int:
     """
-    Reordena a playlist via delete + re-insert.
-    Custo de quota: ~100 unidades por vídeo (50 delete + 50 insert).
-    Para playlists grandes (100+ vídeos) pode atingir o limite diário de 10.000.
+    Calcula quantos vídeos precisam ser movidos (sem fazer chamadas de API).
+
+    Percorre target_ids da esquerda para direita simulando o estado da playlist.
+    Sempre que o item correto não está na posição esperada, contabiliza um move.
+    Complexidade: O(n²) — aceitável para playlists de até alguns milhares de itens.
     """
-    total = len(sorted_videos)
-    print(f"\n🔄 Reordenando {total} vídeos na playlist...")
-    print("   ⚠️  Isso usa ~100 unidades de quota por vídeo.")
+    working = list(current_ids)
+    moves = 0
+    for target_pos, vid in enumerate(target_ids):
+        current_pos = working.index(vid)
+        if current_pos != target_pos:
+            working.pop(current_pos)
+            working.insert(target_pos, vid)
+            moves += 1
+    return moves
 
-    # Etapa 1: remover todos os itens
-    print(f"\n   [1/2] Removendo {total} itens...")
-    for i, video in enumerate(sorted_videos, 1):
-        item_id = item_id_map[video["video_id"]]
-        try:
-            youtube.playlistItems().delete(id=item_id).execute()
-        except HttpError as e:
-            print(f"   ⚠️  Erro ao remover '{video['title'][:40]}': {e}")
-        if i % 10 == 0:
-            print(f"      {i}/{total} removidos...")
 
-    # Etapa 2: reinserir na ordem correta
-    print(f"\n   [2/2] Reinserindo {total} itens em ordem...")
-    for i, video in enumerate(sorted_videos):
+def reorder_incremental(youtube, playlist_id: str, sorted_videos: list[dict],
+                        item_id_map: dict[str, str],
+                        current_ids: list[str]) -> int:
+    """
+    Reordena a playlist movendo apenas os vídeos que estão fora de posição.
+
+    Algoritmo:
+      - Mantém `working`, espelho local do estado da playlist no servidor.
+      - Percorre a ordem alvo da esquerda para direita.
+      - Quando um vídeo não está na posição esperada, chama playlistItems.update
+        com sua posição alvo e atualiza `working` para refletir o novo estado.
+      - Vídeos já no lugar certo são pulados sem custo de quota.
+
+    Custo de quota: 50 unidades × (número de vídeos movidos).
+    Caso típico (playlist quase ordenada + poucos vídeos novos): custo mínimo.
+    Pior caso (ordem completamente invertida): 50 × N unidades.
+
+    Retorna o número de vídeos efetivamente movidos.
+    """
+    target_ids = [v["video_id"] for v in sorted_videos]
+    video_title = {v["video_id"]: v["title"] for v in sorted_videos}
+
+    working = list(current_ids)
+    moved = 0
+    total_to_move = compute_moves(list(current_ids), target_ids)
+
+    if total_to_move == 0:
+        return 0
+
+    print(f"\n🔄 Movendo {total_to_move} vídeo(s) de {len(target_ids)} na playlist...")
+    print(f"   Custo estimado: ~{total_to_move * 50} unidades de quota")
+
+    for target_pos, vid in enumerate(target_ids):
+        current_pos = working.index(vid)
+        if current_pos == target_pos:
+            continue  # já está no lugar — sem custo de quota
+
         try:
-            youtube.playlistItems().insert(
+            youtube.playlistItems().update(
                 part="snippet",
                 body={
+                    "id": item_id_map[vid],
                     "snippet": {
                         "playlistId": playlist_id,
+                        "position": target_pos,
                         "resourceId": {
                             "kind": "youtube#video",
-                            "videoId": video["video_id"],
+                            "videoId": vid,
                         },
-                        "position": i,
-                    }
+                    },
                 },
             ).execute()
         except HttpError as e:
-            print(f"   ⚠️  Erro ao inserir '{video['title'][:40]}': {e}")
+            print(f"   ⚠️  Erro ao mover \'{video_title.get(vid, vid)[:40]}\': {e}")
+            continue  # mantém working inalterado para não desincronizar
 
-        if (i + 1) % 10 == 0 or (i + 1) == total:
-            print(f"      {i + 1}/{total} inseridos...")
+        # Atualiza o espelho local para refletir o estado real do servidor
+        working.pop(current_pos)
+        working.insert(target_pos, vid)
+        moved += 1
 
-    print("\n✅ Playlist reordenada com sucesso!")
+        if moved % 10 == 0 or moved == total_to_move:
+            print(f"      {moved}/{total_to_move} movidos...")
 
+    print(f"\n✅ {moved} vídeo(s) reposicionado(s) com sucesso!")
+    return moved
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
@@ -462,18 +500,38 @@ def main() -> None:
         print(f"  {i + 1:3}.  [{v['channel_name'][:25]:<25}]  {v['title'][:45]}")
     print()
 
-    # ── Verificar se já está ordenado ────────────────────────────────────────
-    if orders_match(current_order, sorted_videos):
+    # ── Calcular impacto antes de confirmar ──────────────────────────────────
+    QUOTA_DAILY_LIMIT = 10_000
+    QUOTA_PER_MOVE    = 50
+
+    target_ids   = [v["video_id"] for v in sorted_videos]
+    moves_needed = compute_moves(current_order, target_ids)
+
+    if moves_needed == 0:
         print("✅ Playlist já está na ordem correta. Nenhuma alteração necessária.")
         return
 
+    quota_cost    = moves_needed * QUOTA_PER_MOVE
+    quota_max     = len(sorted_videos) * QUOTA_PER_MOVE
+
+    if quota_cost > QUOTA_DAILY_LIMIT:
+        print(f"\n  ⚠️  ATENÇÃO: {moves_needed} vídeo(s) precisam ser movidos "
+              f"(~{quota_cost} unidades de quota).")
+        print(f"      O limite diário da API é {QUOTA_DAILY_LIMIT} unidades.")
+        print("      A operação pode falhar no meio da execução.")
+        print("      Sugestão: divida em duas execuções em dias diferentes,")
+        print("      ou aguarde a cota ser reiniciada (meia-noite, horário do Pacífico).")
+    else:
+        print(f"\n  ℹ️  {moves_needed} vídeo(s) precisam ser movidos "
+              f"(~{quota_cost} unidades de quota de {quota_max} no máximo).")
+
     # ── Confirmar e aplicar ───────────────────────────────────────────────────
-    confirm = input("Aplicar esta ordem na sua playlist do YouTube? [s/N]: ").strip().lower()
+    confirm = input("\nAplicar esta ordem na sua playlist do YouTube? [s/N]: ").strip().lower()
     if confirm not in ("s", "sim", "y", "yes"):
         print("Cancelado. Nenhuma alteração feita.")
         return
 
-    reorder_playlist(youtube, playlist_id, sorted_videos, item_id_map)
+    reorder_incremental(youtube, playlist_id, sorted_videos, item_id_map, current_order)
 
 
 if __name__ == "__main__":
